@@ -13,11 +13,14 @@ See the License for the specific language governing permissions and
 limitations under the License.
 ==============================================================================*/
 
+#include <dlfcn.h>
 #include <torch/library.h>
 
-#include <dlfcn.h>
+#include <algorithm>
+#include <cmath>
 
 #include "acl/acl_rt.h"
+#include "mega_kda_ops.h"
 #include "pytorch_npu_helper.hpp"
 
 void select_unshared_kv_impl_npu(
@@ -86,6 +89,26 @@ at::Tensor x_attention_impl_npu(const at::Tensor& query,
                actual_shared_kvlen,
                decode_step,
                shared_block_tables,
+               scale_value,
+               attnOut);
+
+  return attnOut;
+}
+
+at::Tensor cross_attention_impl_npu(const at::Tensor& query,
+                                    const at::Tensor& key_cache,
+                                    const at::Tensor& value_cache,
+                                    const at::Tensor& block_table,
+                                    const at::Tensor& actual_kv_lens,
+                                    double scale_value = 0.0) {
+  at::Tensor attnOut = at::empty_like(query);
+
+  EXEC_NPU_CMD(aclnnCrossAttention,
+               query,
+               key_cache,
+               value_cache,
+               block_table,
+               actual_kv_lens,
                scale_value,
                attnOut);
 
@@ -179,9 +202,14 @@ std::tuple<at::Tensor, at::Tensor> laser_attention_impl_npu(
   int64_t B = q_sizes[0];
   int64_t N = q_sizes[1];
   int64_t S = q_sizes[2];
-  auto float_opts = query.options().dtype(at::kFloat);
+  const auto float_opts = query.options().dtype(at::kFloat);
+  const bool mixed_inputs = query.scalar_type() == at::kBFloat16 &&
+                            key.scalar_type() == at::kBFloat16 &&
+                            value.scalar_type() == at::kHalf;
+  const auto attention_opts =
+      query.options().dtype(mixed_inputs ? at::kBFloat16 : at::kFloat);
   at::Tensor softmax_log_max_sum = at::zeros({B, N, S}, float_opts);
-  at::Tensor attention_out = at::zeros(q_sizes, float_opts);
+  at::Tensor attention_out = at::zeros(q_sizes, attention_opts);
   // aclnn expects inputLayout as char* (1 slot). Passing c10::string_view
   // (16 bytes = 2 slots) shifts all subsequent args and corrupts the output
   // tensor pointers -> SIGSEGV. Convert to char* like dequant_swiglu_quant.
@@ -224,6 +252,9 @@ at::Tensor x_flash_attention_infer_impl_npu(
   // aclnn expects layout as char* (1 slot). Passing c10::string_view
   // (16 bytes = 2 slots) shifts subsequent args -> SIGSEGV.
   char* layout_c = const_cast<char*>(layout.c_str());
+  // ConvertTypes(Ts&...) binds by lvalue ref; optional args must be named
+  // lvalues (an rvalue temporary fails to compile).
+  const c10::optional<at::Tensor> kvstarts_opt = c10::nullopt;
   EXEC_NPU_CMD(aclnnXFlashAttentionInfer,
                query,
                key_cache,
@@ -233,7 +264,7 @@ at::Tensor x_flash_attention_infer_impl_npu(
                actual_q_lens,
                actual_kv_lens,
                extra_tiling,
-               c10::optional<at::Tensor>{},  // kvstarts: full KV prefix
+               kvstarts_opt,  // kvstarts: full KV prefix
                layout_c,
                qHead,
                kvHead,
@@ -293,6 +324,121 @@ at::Tensor multi_latent_attention_impl_npu(
                atten_out,
                lse_out);
   return atten_out;
+}
+
+// kv_quant_sparse_flash_attention_va: paged KV int8-quant sparse flash
+// attention (vLLM variant, separate NoPE/RoPE head dim). Signature mirrors
+// xllm_ops op_adpt kv_quant_sparse_flash_attention_va_torch_adpt.h.
+// Returns (attention_out, softmax_max, softmax_sum); softmax outputs are
+// empty ({0}) unless return_softmax_lse is true.
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+kv_quant_sparse_flash_attention_va_impl_npu(
+    const at::Tensor& query,
+    const at::Tensor& key,
+    const at::Tensor& value,
+    const at::Tensor& sparse_indices,
+    double scale_value,
+    int64_t key_quant_mode,
+    int64_t value_quant_mode,
+    const c10::optional<at::Tensor>& key_dequant_scale,
+    const c10::optional<at::Tensor>& value_dequant_scale,
+    const c10::optional<at::Tensor>& block_table,
+    const c10::optional<at::Tensor>& actual_seq_lengths_query,
+    const c10::optional<at::Tensor>& actual_seq_lengths_kv,
+    int64_t sparse_block_size,
+    const std::string& layout_query,
+    const std::string& layout_kv,
+    int64_t sparse_mode,
+    int64_t pre_tokens,
+    int64_t next_tokens,
+    int64_t attention_mode,
+    int64_t quant_scale_repo_mode,
+    int64_t tile_size,
+    int64_t rope_head_dim,
+    bool return_softmax_lse) {
+  constexpr int64_t DIM_0 = 0;
+  constexpr int64_t DIM_1 = 1;
+  constexpr int64_t DIM_2 = 2;
+  constexpr int64_t DIM_3 = 3;
+
+  TORCH_CHECK(layout_query == "BSND" || layout_query == "TND",
+              "The layout of query only support BSND and TND, but got ",
+              layout_query);
+  for (size_t i = 0; i < query.sizes().size(); ++i) {
+    TORCH_CHECK(query.size(i) > 0,
+                "All values within query's shape should be greater than 0, "
+                "but shape[", i, "] is ", query.size(i));
+  }
+
+  at::SmallVector<int64_t, 8> out_size;
+  if (layout_query == "BSND") {
+    TORCH_CHECK(query.dim() == 4,
+                "When the layout of query is BSND, the query dimension must "
+                "be 4, but got ", query.dim());
+    out_size = {query.size(DIM_0), query.size(DIM_1), query.size(DIM_2),
+                query.size(DIM_3) - rope_head_dim};
+  } else {
+    TORCH_CHECK(query.dim() == 3,
+                "When the layout of query is TND, the query dimension must "
+                "be 3, but got ", query.dim());
+    out_size = {query.size(DIM_0), query.size(DIM_1),
+                query.size(DIM_2) - rope_head_dim};
+  }
+  at::Tensor attention_out = at::empty(out_size, query.options());
+
+  at::SmallVector<int64_t, 8> softmax_size;
+  if (return_softmax_lse) {
+    if (query.dim() == 3) {
+      const int64_t kv_head_dim =
+          layout_kv == "PA_BSND" ? key.size(DIM_2) : key.size(DIM_1);
+      softmax_size = {kv_head_dim, query.size(DIM_0),
+                      query.size(DIM_1) / kv_head_dim};
+    } else {
+      softmax_size = {query.size(DIM_0), key.size(DIM_2), query.size(DIM_1),
+                      query.size(DIM_2) / key.size(DIM_2)};
+    }
+  } else {
+    softmax_size = {0};
+  }
+  at::Tensor softmax_max =
+      at::empty(softmax_size, query.options().dtype(at::kFloat));
+  at::Tensor softmax_sum =
+      at::empty(softmax_size, query.options().dtype(at::kFloat));
+
+  // layout strings must be passed via named char* lvalues; a temporary's
+  // c_str() in the varargs below -> SIGSEGV (see laser_attention).
+  char* layout_query_ptr = const_cast<char*>(layout_query.c_str());
+  char* layout_kv_ptr = const_cast<char*>(layout_kv.c_str());
+
+  EXEC_NPU_CMD(aclnnKvQuantSparseFlashAttentionVa,
+               query,
+               key,
+               value,
+               sparse_indices,
+               key_dequant_scale,
+               value_dequant_scale,
+               block_table,
+               actual_seq_lengths_query,
+               actual_seq_lengths_kv,
+               scale_value,
+               key_quant_mode,
+               value_quant_mode,
+               sparse_block_size,
+               layout_query_ptr,
+               layout_kv_ptr,
+               sparse_mode,
+               pre_tokens,
+               next_tokens,
+               attention_mode,
+               quant_scale_repo_mode,
+               tile_size,
+               rope_head_dim,
+               return_softmax_lse,
+               attention_out,
+               softmax_max,
+               softmax_sum);
+  return std::tuple<at::Tensor, at::Tensor, at::Tensor>(
+      attention_out, softmax_max, softmax_sum);
 }
 
 at::Tensor causal_conv1d(
@@ -610,6 +756,174 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> layer_norm_fwd_impl_npu(
   return std::make_tuple(y, mean, rstd);
 }
 
+// Output capacity of ecr_routing_normalize_compact: C = sum over samples of
+// ceil(len * float32(top_p) - 1e-12) clamped to [1, len] (0 for an empty
+// sample). Mirrors the host tiling so outputs are allocated before the launch.
+static int64_t EcrCompactCapacity(const at::Tensor& prob,
+                                  at::IntArrayRef seq_lengths,
+                                  double top_p) {
+  TORCH_CHECK(prob.dim() == 2, "prob must be rank two [E,S], got ",
+              prob.dim());
+  const int64_t s = prob.size(1);
+  const int64_t b = seq_lengths.size() <= 1 ? 1 : seq_lengths.size();
+  TORCH_CHECK(b <= 32, "seq_lengths supports at most 32 samples, got ", b);
+  const double p = static_cast<double>(static_cast<float>(top_p));
+  int64_t base = 0;
+  int64_t capacity = 0;
+  for (int64_t sample = 0; sample < b; ++sample) {
+    const int64_t len = seq_lengths.size() <= 1 ? s : seq_lengths[sample];
+    TORCH_CHECK(len >= 0, "seq_lengths entries must be nonnegative, got ",
+                len);
+    base += len;
+    if (len == 0) {
+      continue;
+    }
+    const double rounded = std::ceil(static_cast<double>(len) * p - 1e-12);
+    capacity += static_cast<int64_t>(
+        std::min(static_cast<double>(len), std::max(1.0, rounded)));
+  }
+  TORCH_CHECK(base == s, "seq_lengths must sum to prob.size(1)=", s, ", got ",
+              base);
+  return capacity;
+}
+
+std::tuple<at::Tensor, at::Tensor> ecr_routing_normalize_compact_impl_npu(
+    const at::Tensor& prob,
+    const at::Tensor& tau_val,
+    const at::Tensor& tau_idx,
+    const at::Tensor& sums,
+    const at::Tensor& cnts,
+    at::IntArrayRef seq_lengths,
+    double top_p,
+    double eps) {
+  const int64_t capacity = EcrCompactCapacity(prob, seq_lengths, top_p);
+  const int64_t e = prob.size(0);
+  at::Tensor ids =
+      at::empty({e, capacity}, prob.options().dtype(at::ScalarType::Int));
+  at::Tensor weights = at::empty({e, capacity}, prob.options());
+  // Capacity 0 can only mean S == 0; the source extension skipped the launch
+  // there and so does this binding (there is no slot to write).
+  if (capacity == 0) {
+    return std::make_tuple(ids, weights);
+  }
+  // aclnn signature: (prob, tauVal, tauIdx, sums, cnts, seqLengths, topP, eps,
+  // ids, weights). Unused slots are written as -1/0 by the kernel.
+  // A zero-entry list means one global sample; spell it as [S] so the attr
+  // array is never empty, which the aclnn attr conversion rejects.
+  const std::vector<int64_t> global_lengths{prob.size(1)};
+  const at::IntArrayRef lengths_arg =
+      seq_lengths.size() <= 1 ? at::IntArrayRef(global_lengths) : seq_lengths;
+  EXEC_NPU_CMD(aclnnEcrRoutingNormalizeCompact,
+               prob,
+               tau_val,
+               tau_idx,
+               sums,
+               cnts,
+               lengths_arg,
+               top_p,
+               eps,
+               ids,
+               weights);
+  return std::make_tuple(ids, weights);
+}
+
+// Threshold outputs are [E,B]: the sample-local k-th value, its token index
+// and the count of strictly greater values. Validate the sampling layout here
+// so the launch matches the host tiling contract.
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+ecr_expert_selection_threshold_impl_npu(const at::Tensor& prob,
+                                        at::IntArrayRef seq_lengths,
+                                        double top_p) {
+  TORCH_CHECK(prob.dim() == 2, "prob must be rank two [E,S], got ",
+              prob.dim());
+  const int64_t e = prob.size(0);
+  const int64_t s = prob.size(1);
+  TORCH_CHECK(e >= 1 && e <= 64, "prob.size(0) must be in [1,64], got ", e);
+  const int64_t b = seq_lengths.size() <= 1 ? 1 : seq_lengths.size();
+  TORCH_CHECK(b <= 32, "seq_lengths supports at most 32 samples, got ", b);
+  int64_t base = 0;
+  for (int64_t sample = 0; sample < b; ++sample) {
+    const int64_t len = seq_lengths.size() <= 1 ? s : seq_lengths[sample];
+    TORCH_CHECK(len >= 0, "seq_lengths entries must be nonnegative, got ",
+                len);
+    base += len;
+  }
+  TORCH_CHECK(base == s, "seq_lengths must sum to prob.size(1)=", s, ", got ",
+              base);
+  at::Tensor tau_val = at::empty({e, b}, prob.options());
+  at::Tensor tau_idx =
+      at::empty({e, b}, prob.options().dtype(at::ScalarType::Int));
+  at::Tensor n_gt =
+      at::empty({e, b}, prob.options().dtype(at::ScalarType::Int));
+  // A zero-entry list means one global sample; spell it as [S] so the attr
+  // array is never empty, which the aclnn attr conversion rejects.
+  const std::vector<int64_t> global_lengths{s};
+  const at::IntArrayRef lengths_arg =
+      seq_lengths.size() <= 1 ? at::IntArrayRef(global_lengths) : seq_lengths;
+  // aclnn signature: (prob, seqLengths, topP, tauVal, tauIdx, nGt). Empty
+  // samples still launch so the kernel writes the 2/-1/0 sentinels.
+  EXEC_NPU_CMD(aclnnEcrExpertSelectionThreshold,
+               prob,
+               lengths_arg,
+               top_p,
+               tau_val,
+               tau_idx,
+               n_gt);
+  return std::make_tuple(tau_val, tau_idx, n_gt);
+}
+
+// Token statistics consume the S2 thresholds: sums/cnts are [S], accumulated
+// over experts per token. Threshold shapes must be [E,B] so the kernel's
+// [expert, sample] table walk stays inside the inputs.
+std::tuple<at::Tensor, at::Tensor> ecr_token_routing_statistics_impl_npu(
+    const at::Tensor& prob,
+    const at::Tensor& tau_val,
+    const at::Tensor& tau_idx,
+    at::IntArrayRef seq_lengths) {
+  TORCH_CHECK(prob.dim() == 2, "prob must be rank two [E,S], got ",
+              prob.dim());
+  const int64_t e = prob.size(0);
+  const int64_t s = prob.size(1);
+  TORCH_CHECK(e >= 1 && e <= 64, "prob.size(0) must be in [1,64], got ", e);
+  const int64_t b = seq_lengths.size() <= 1 ? 1 : seq_lengths.size();
+  TORCH_CHECK(b <= 32, "seq_lengths supports at most 32 samples, got ", b);
+  int64_t base = 0;
+  for (int64_t sample = 0; sample < b; ++sample) {
+    const int64_t len = seq_lengths.size() <= 1 ? s : seq_lengths[sample];
+    TORCH_CHECK(len >= 0, "seq_lengths entries must be nonnegative, got ",
+                len);
+    TORCH_CHECK(len <= 2097152, "seq_lengths entries must be at most 2097152");
+    base += len;
+  }
+  TORCH_CHECK(base == s, "seq_lengths must sum to prob.size(1)=", s, ", got ",
+              base);
+  TORCH_CHECK(tau_val.dim() == 2 && tau_val.size(0) == e &&
+                  tau_val.size(1) == b,
+              "tau_val must be [E,B]=[", e, ",", b, "]");
+  TORCH_CHECK(tau_idx.dim() == 2 && tau_idx.size(0) == e &&
+                  tau_idx.size(1) == b,
+              "tau_idx must be [E,B]=[", e, ",", b, "]");
+  at::Tensor sums = at::empty({s}, prob.options());
+  at::Tensor cnts = at::empty({s}, prob.options());
+  if (s == 0) {
+    return std::make_tuple(sums, cnts);
+  }
+  // A zero-entry list means one global sample; spell it as [S] so the attr
+  // array is never empty, which the aclnn attr conversion rejects.
+  const std::vector<int64_t> global_lengths{s};
+  const at::IntArrayRef lengths_arg =
+      seq_lengths.size() <= 1 ? at::IntArrayRef(global_lengths) : seq_lengths;
+  // aclnn signature: (prob, tauVal, tauIdx, seqLengths, sums, cnts).
+  EXEC_NPU_CMD(aclnnEcrTokenRoutingStatistics,
+               prob,
+               tau_val,
+               tau_idx,
+               lengths_arg,
+               sums,
+               cnts);
+  return std::make_tuple(sums, cnts);
+}
+
 std::tuple<at::Tensor, at::Tensor> moe_fused_add_topk_impl_npu(
     const at::Tensor& x,
     const at::Tensor& add_num,
@@ -659,6 +973,24 @@ at::Tensor replace_token_impl_npu(const at::Tensor& forked_token_ids,
   at::Tensor output = at::empty(forked_token_ids.sizes(), forked_token_ids.options());
   EXEC_NPU_CMD(aclnnReplaceToken, forked_token_ids, last_step_output_token_ids, output);
   return output;
+}
+
+at::Tensor rejection_sample_impl_npu(
+    const at::Tensor& target_logits,
+    const at::Tensor& draft_ids,
+    const c10::optional<at::Tensor>& draft_logits,
+    const c10::optional<at::Tensor>& uniforms,
+    const c10::optional<at::Tensor>& do_sample) {
+  at::Tensor tokens = at::empty({target_logits.size(0), target_logits.size(1)},
+                                target_logits.options().dtype(at::kLong));
+  EXEC_NPU_CMD(aclnnRejectionSample,
+               target_logits,
+               draft_ids,
+               draft_logits,
+               uniforms,
+               do_sample,
+               tokens);
+  return tokens;
 }
 
 std::tuple<at::Tensor,
@@ -754,6 +1086,67 @@ at::Tensor& scatter_nd_update_v2_impl_npu(
   return var;
 }
 
+at::Tensor quant_lightning_indexer_v2_metadata_va_impl_npu(
+    int64_t num_heads_q,
+    int64_t num_heads_k,
+    int64_t head_dim,
+    int64_t topk,
+    int64_t quant_mode,
+    const c10::optional<at::Tensor>& cu_seqlens_q,
+    const c10::optional<at::Tensor>& cu_seqlens_k,
+    const c10::optional<at::Tensor>& seqused_q,
+    const c10::optional<at::Tensor>& seqused_k,
+    const c10::optional<at::Tensor>& cmp_residual_k,
+    int64_t batch_size,
+    int64_t max_seqlen_q,
+    int64_t max_seqlen_k,
+    std::string layout_q,
+    std::string layout_k,
+    int64_t mask_mode,
+    int64_t cmp_ratio) {
+  // Every Tensor argument may be omitted, so the output device has to be
+  // resolved explicitly: the first present optional Tensor wins.
+  at::Device output_device = at::Device("npu");
+  if (cu_seqlens_q.has_value() && cu_seqlens_q.value().defined()) {
+    output_device = cu_seqlens_q.value().device();
+  } else if (cu_seqlens_k.has_value() && cu_seqlens_k.value().defined()) {
+    output_device = cu_seqlens_k.value().device();
+  } else if (seqused_q.has_value() && seqused_q.value().defined()) {
+    output_device = seqused_q.value().device();
+  } else if (seqused_k.has_value() && seqused_k.value().defined()) {
+    output_device = seqused_k.value().device();
+  } else if (cmp_residual_k.has_value() && cmp_residual_k.value().defined()) {
+    output_device = cmp_residual_k.value().device();
+  }
+
+  at::Tensor output = at::zeros({1024},
+      at::TensorOptions().dtype(at::kInt).device(output_device));
+
+  char* layout_q_ptr = const_cast<char*>(layout_q.c_str());
+  char* layout_k_ptr = const_cast<char*>(layout_k.c_str());
+
+  EXEC_NPU_CMD(aclnnQuantLightningIndexerV2MetadataVa,
+               cu_seqlens_q,
+               cu_seqlens_k,
+               seqused_q,
+               seqused_k,
+               cmp_residual_k,
+               num_heads_q,
+               num_heads_k,
+               head_dim,
+               topk,
+               quant_mode,
+               batch_size,
+               max_seqlen_q,
+               max_seqlen_k,
+               layout_q_ptr,
+               layout_k_ptr,
+               mask_mode,
+               cmp_ratio,
+               output);
+  return output;
+}
+
 std::tuple<at::Tensor&, at::Tensor&> reshape_and_cache_a5_impl_npu(
     const at::Tensor& key,
     const at::Tensor& value,
@@ -781,6 +1174,54 @@ at::Tensor hc_post_impl_npu(const at::Tensor& x,
   return y;
 }
 
+at::Tensor hc_post_va_impl_npu(const at::Tensor& x,
+                               const at::Tensor& residual,
+                               const at::Tensor& post,
+                               const at::Tensor& comb) {
+  // y has the same shape / dtype as residual ([bs, hc, d]).
+  at::Tensor y = at::empty(residual.sizes(), residual.options());
+  EXEC_NPU_CMD(aclnnHcPostVa, x, residual, post, comb, y);
+  return y;
+}
+
+at::Tensor ada_rms_norm_impl_npu(const at::Tensor& x,
+                               const at::Tensor& scale,
+                               const at::Tensor& shift,
+                               const c10::optional<at::Tensor>& weight,
+                               double epsilon) {
+  TORCH_CHECK(x.is_privateuseone(), "x must be on NPU");
+  TORCH_CHECK(std::isfinite(epsilon) && epsilon > 0.0 &&
+              std::isfinite(static_cast<float>(epsilon)) &&
+              static_cast<float>(epsilon) > 0.0f,
+              "eps must remain finite and > 0 after conversion to FP32");
+  at::Tensor out = at::empty(x.sizes(), x.options());
+  if (x.numel() != 0) {
+    EXEC_NPU_CMD(aclnnAdaRmsNorm, x, scale, shift, weight, epsilon, out);
+  }
+  return out;
+}
+
+at::Tensor rms_norm_channels_impl_npu(const at::Tensor& value,
+                                      const at::Tensor& gamma,
+                                      double epsilon) {
+  // Channel-axis RMSNorm on a contiguous [B, C, T, H, W] tensor.
+  TORCH_CHECK(value.dim() == 5, "value must be 5D [B, C, T, H, W]");
+  TORCH_CHECK(gamma.dim() == 1, "gamma must be 1D");
+  TORCH_CHECK(value.size(1) == gamma.size(0),
+              "gamma numel must match the channel dimension");
+  TORCH_CHECK(value.scalar_type() == gamma.scalar_type(),
+              "value and gamma must have the same dtype");
+  TORCH_CHECK(value.is_contiguous(), "value must be contiguous");
+  TORCH_CHECK(gamma.is_contiguous(), "gamma must be contiguous");
+  TORCH_CHECK(std::isfinite(epsilon) && epsilon >= 0.0,
+              "eps must be finite and non-negative");
+  at::Tensor out = at::empty(value.sizes(), value.options());
+  if (value.numel() != 0) {
+    EXEC_NPU_CMD(aclnnRmsNormChannels, value, gamma, epsilon, out);
+  }
+  return out;
+}
+
 std::tuple<at::Tensor, at::Tensor, at::Tensor> add_rms_norm_bias_impl_npu(
     const at::Tensor& x1,
     const at::Tensor& x2,
@@ -804,6 +1245,19 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> add_rms_norm_bias_impl_npu(
 
   EXEC_NPU_CMD(aclnnAddRmsNormBias, x1, x2, gamma, beta, epsilon, y, rstd, x);
   return std::make_tuple(y, rstd, x);
+}
+
+std::tuple<at::Tensor, at::Tensor> rms_norm_cast_va_impl_npu(
+    const at::Tensor& x,
+    const at::Tensor& gamma,
+    double epsilon) {
+  // rstd = 1/sqrt(mean(x^2, -1) + eps); y = x*rstd*gamma (input dtype);
+  // y_fp32 = y widened to fp32 (already-rounded result for MoE routing).
+  at::Tensor y = at::empty(x.sizes(), x.options());
+  at::Tensor y_fp32 =
+      at::empty(x.sizes(), x.options().dtype(at::ScalarType::Float));
+  EXEC_NPU_CMD(aclnnRmsNormCastVa, x, gamma, epsilon, y, y_fp32);
+  return std::make_tuple(y, y_fp32);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor>
@@ -835,6 +1289,95 @@ gamma_add_rms_norm_impl_npu(const at::Tensor& x1,
                rstd,
                x);
   return std::make_tuple(y, rstd, x);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor>
+add_gamma_add_rms_norm_impl_npu(const at::Tensor& x1,
+                                const at::Tensor& x2,
+                                const at::Tensor& x3,
+                                const at::Tensor& gamma,
+                                double epsilon,
+                                bool add_gamma_offset) {
+  // x = x1 + x2 + x3; rstd = 1/sqrt(mean(x^2, gamma dims) + eps);
+  // y = x*rstd*(gamma + add_gamma_offset).
+  auto sizes = x1.sizes().vec();
+  const int64_t dim_x = static_cast<int64_t>(sizes.size());
+  const int64_t dim_gamma = gamma.dim();
+  std::vector<int64_t> rstd_shape(sizes.begin(), sizes.end());
+  for (int64_t i = dim_x - dim_gamma; i < dim_x && i >= 0; ++i) {
+    rstd_shape[i] = 1;
+  }
+
+  at::Tensor y = at::empty(sizes, x1.options());
+  at::Tensor rstd =
+      at::empty(rstd_shape, x1.options().dtype(at::ScalarType::Float));
+  at::Tensor x = at::empty(sizes, x1.options());
+
+  EXEC_NPU_CMD(aclnnAddGammaAddRmsNorm,
+               x1,
+               x2,
+               x3,
+               gamma,
+               epsilon,
+               add_gamma_offset,
+               y,
+               rstd,
+               x);
+  return std::make_tuple(y, rstd, x);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor> split_qkv_norm_rope_impl_npu(
+    const at::Tensor& qkv,
+    const at::Tensor& q_gamma,
+    const at::Tensor& k_gamma,
+    const at::Tensor& cos,
+    const at::Tensor& sin,
+    int64_t num_q_heads,
+    int64_t num_kv_heads,
+    double epsilon,
+    bool gqa_expand,
+    bool layout_bnsd,
+    bool kv_interleaved,
+    int64_t rope_dim) {
+  constexpr int64_t kHeadDimFallback = 128;
+  const int64_t kHeadDim = q_gamma.dim() > 0 ? q_gamma.size(-1) : kHeadDimFallback;
+  // rank<2 时 std::vector::operator[] 会越界读（.vec() 已无 TORCH_CHECK），先校验
+  TORCH_CHECK(qkv.dim() == 3, "qkv must be rank-3 [B,S,stride], got rank ", qkv.dim());
+  auto sizes = qkv.sizes().vec();
+  const int64_t batch = sizes[0];
+  const int64_t seq_len = sizes[1];
+  const int64_t kv_heads = gqa_expand ? num_q_heads : num_kv_heads;
+
+  auto make_shape = [&](int64_t heads) {
+    if (layout_bnsd) {
+      return std::vector<int64_t>{batch, heads, seq_len, kHeadDim};
+    }
+    return std::vector<int64_t>{batch, seq_len, heads * kHeadDim};
+  };
+
+  at::Tensor q = at::empty(make_shape(num_q_heads), qkv.options());
+  at::Tensor k = at::empty(make_shape(kv_heads), qkv.options());
+  at::Tensor v = at::empty(make_shape(kv_heads), qkv.options());
+  // 生成的 aclnn 接口按 OpDef 的 Float 属性取 float（EXEC_NPU_CMD 需要左值）
+  float eps_f = static_cast<float>(epsilon);
+
+  EXEC_NPU_CMD(aclnnSplitQkvNormRope,
+               qkv,
+               q_gamma,
+               k_gamma,
+               cos,
+               sin,
+               num_q_heads,
+               num_kv_heads,
+               eps_f,
+               gqa_expand,
+               layout_bnsd,
+               kv_interleaved,
+               rope_dim,
+               q,
+               k,
+               v);
+  return std::make_tuple(q, k, v);
 }
 
 std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>
@@ -1926,8 +2469,12 @@ mega_gdn_decode(
     const at::Tensor& write_state_indices,
     const at::Tensor& norm_weight,
     bool fla_ssm_state_layout) {
-  at::Tensor conv_out = at::empty_like(qkv);
-  at::Tensor out = at::empty_like(z);
+  TORCH_CHECK(conv_state.is_contiguous(),
+              "mega_gdn_decode: conv_state must be contiguous");
+  TORCH_CHECK(ssm_state.is_contiguous(),
+              "mega_gdn_decode: ssm_state must be contiguous");
+  at::Tensor conv_out = at::empty(qkv.sizes(), qkv.options());
+  at::Tensor out = at::empty(z.sizes(), z.options());
   EXEC_NPU_CMD(aclnnMegaGdnDecode,
                qkv,
                z,
@@ -1966,8 +2513,12 @@ mega_gdn_mtp_decode(
     const at::Tensor& num_accepted_tokens,
     const at::Tensor& norm_weight,
     bool fla_ssm_state_layout) {
-  at::Tensor conv_out = at::empty_like(qkv);
-  at::Tensor out = at::empty_like(z);
+  TORCH_CHECK(conv_state.is_contiguous(),
+              "mega_gdn_mtp_decode: conv_state must be contiguous");
+  TORCH_CHECK(ssm_state.is_contiguous(),
+              "mega_gdn_mtp_decode: ssm_state must be contiguous");
+  at::Tensor conv_out = at::empty(qkv.sizes(), qkv.options());
+  at::Tensor out = at::empty(z.sizes(), z.options());
   EXEC_NPU_CMD(aclnnMegaGdnMtpDecode,
                qkv,
                z,
@@ -2011,6 +2562,10 @@ at::Tensor mega_gdn_prefill_op(
     const at::Tensor& cu_seqlens,
     const at::Tensor& norm_weight,
     int64_t num_matrices) {
+  TORCH_CHECK(conv_state.is_contiguous(),
+              "mega_gdn_prefill_op: conv_state must be contiguous");
+  TORCH_CHECK(ssm_cache.is_contiguous(),
+              "mega_gdn_prefill_op: ssm_cache must be contiguous");
   uint64_t ffts_addr = 0;
   const char* soc_name = aclrtGetSocName();
   const bool is_ascend950 =
@@ -2039,7 +2594,7 @@ at::Tensor mega_gdn_prefill_op(
   TORCH_CHECK(num_matrices > 0, "num_matrices must be positive");
   int64_t ffts_addr_arg = static_cast<int64_t>(ffts_addr);
 
-  at::Tensor out = at::empty_like(z);
+  at::Tensor out = at::empty(z.sizes(), z.options());
   EXEC_NPU_CMD(aclnnMegaGdnPrefillOp,
                mixed_qkv,
                b,
@@ -2067,12 +2622,404 @@ at::Tensor mega_gdn_prefill_op(
   return out;
 }
 
+namespace xllm_ops_hc_pre_va {
+std::tuple<at::Tensor, at::Tensor, at::Tensor> construct_hc_pre_output_tensor(
+    const at::Tensor& x,
+    int64_t hc_mult) {
+  auto xDims = x.dim();
+  at::SmallVector<int64_t, 8> y_size;
+  at::SmallVector<int64_t, 8> post_size;
+  at::SmallVector<int64_t, 8> comb_frag_size;
+  if (xDims == 4) {
+    auto batch = x.size(0);
+    auto size = x.size(1);
+    auto d = x.size(3);
+    y_size = {batch, size, d};
+    post_size = {batch, size, hc_mult};
+    comb_frag_size = {batch, size, hc_mult, hc_mult};
+  } else if (xDims == 3) {
+    auto bs = x.size(0);
+    auto d = x.size(2);
+    y_size = {bs, d};
+    post_size = {bs, hc_mult};
+    comb_frag_size = {bs, hc_mult, hc_mult};
+  }
+
+  at::Tensor y = at::empty(y_size, x.options().dtype(at::kBFloat16));
+  at::Tensor post = at::empty(post_size, x.options().dtype(at::kFloat));
+  at::Tensor comb_frag =
+      at::empty(comb_frag_size, x.options().dtype(at::kFloat));
+
+  return std::tuple<at::Tensor, at::Tensor, at::Tensor>(y, post, comb_frag);
+}
+
+at::Tensor construct_hc_pre_pre_output_tensor(const at::Tensor& x,
+                                              int64_t hc_mult) {
+  at::SmallVector<int64_t, 8> pre_size;
+  if (x.dim() == 4) {
+    pre_size = {x.size(0), x.size(1), hc_mult};
+  } else if (x.dim() == 3) {
+    pre_size = {x.size(0), hc_mult};
+  }
+  return at::empty(pre_size, x.options().dtype(at::kFloat));
+}
+
+void check_hc_pre_shape_and_dtype(const at::Tensor& x,
+                                  const at::Tensor& hc_fn,
+                                  const at::Tensor& hc_scale,
+                                  const at::Tensor& hc_base,
+                                  const c10::optional<at::Tensor>& pre_mix,
+                                  int64_t hc_mult) {
+  constexpr int64_t HC_PRE_HC_LIMIT = 4;
+  constexpr int64_t HC_PRE_MIX_HC_LIMIT = 24;
+  constexpr int64_t HC_SCALE_SIZE = 3;
+  auto x_dims = x.dim();
+  TORCH_CHECK(x_dims == 3 || x_dims == 4,
+              "Input tensor x's dim num should be 3 or 4, actual ",
+              x_dims,
+              ".");
+  for (auto i = 0; i < x_dims; i++) {
+    TORCH_CHECK(x.size(i) > 0,
+                "Input tensor x's shape should be positive, but x.shape[",
+                i,
+                "] is ",
+                x.size(i),
+                ".");
+  }
+
+  auto hc = x_dims == 4 ? x.size(2) : x.size(1);
+  auto d = x_dims == 4 ? x.size(3) : x.size(2);
+  TORCH_CHECK(hc_mult == HC_PRE_HC_LIMIT,
+              "hc_mult only supports ",
+              HC_PRE_HC_LIMIT,
+              ", actual ",
+              hc_mult,
+              ".");
+  TORCH_CHECK(hc == HC_PRE_HC_LIMIT,
+              "The hc of x only supports ",
+              HC_PRE_HC_LIMIT,
+              ", actual ",
+              hc,
+              ".");
+  TORCH_CHECK(hc_fn.dim() == 2,
+              "Input tensor hc_fn's dim num should be 2, actual ",
+              hc_fn.dim(),
+              ".");
+  TORCH_CHECK(hc_fn.size(0) == HC_PRE_MIX_HC_LIMIT,
+              "The hc_fn.shape[0] only supports ",
+              HC_PRE_MIX_HC_LIMIT,
+              ", actual ",
+              hc_fn.size(0),
+              ".");
+  TORCH_CHECK(hc_fn.size(1) == hc * d,
+              "The hc_fn.shape[1] should be hc * d, actual hc_fn.shape[1] is ",
+              hc_fn.size(1),
+              ", hc is ",
+              hc,
+              ", d is ",
+              d,
+              ".");
+  TORCH_CHECK(hc_scale.dim() == 1,
+              "Input tensor hc_scale's dim num should be 1, actual ",
+              hc_scale.dim(),
+              ".");
+  TORCH_CHECK(hc_scale.size(0) == HC_SCALE_SIZE,
+              "Input tensor hc_scale's shape should be [",
+              HC_SCALE_SIZE,
+              "], actual [",
+              hc_scale.size(0),
+              "].");
+  TORCH_CHECK(hc_base.dim() == 1,
+              "Input tensor hc_base's dim num should be 1, actual ",
+              hc_base.dim(),
+              ".");
+  TORCH_CHECK(hc_base.size(0) == HC_PRE_MIX_HC_LIMIT,
+              "The hc_base.shape[0] only supports ",
+              HC_PRE_MIX_HC_LIMIT,
+              ", actual ",
+              hc_base.size(0),
+              ".");
+
+  TORCH_CHECK(x.dtype() == at::kBFloat16, "x's dtype should be BFLOAT16.");
+  TORCH_CHECK(hc_fn.dtype() == at::kFloat, "hc_fn's dtype should be FLOAT32.");
+  TORCH_CHECK(hc_scale.dtype() == at::kFloat,
+              "hc_scale's dtype should be FLOAT32.");
+  TORCH_CHECK(hc_base.dtype() == at::kFloat,
+              "hc_base's dtype should be FLOAT32.");
+  if (pre_mix.has_value() && pre_mix->defined()) {
+    TORCH_CHECK(pre_mix->dtype() == at::kFloat,
+                "pre_mix's dtype should be FLOAT32.");
+    TORCH_CHECK(pre_mix->dim() == x_dims - 1,
+                "pre_mix's dim num should be ",
+                x_dims - 1,
+                ", actual ",
+                pre_mix->dim(),
+                ".");
+    for (auto i = 0; i < x_dims - 1; i++) {
+      TORCH_CHECK(pre_mix->size(i) == x.size(i),
+                  "pre_mix.shape[",
+                  i,
+                  "] should equal x.shape[",
+                  i,
+                  "], actual ",
+                  pre_mix->size(i),
+                  " vs ",
+                  x.size(i),
+                  ".");
+    }
+  }
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> run_hc_pre_fusion(
+    const at::Tensor& x,
+    const at::Tensor& hc_fn,
+    const at::Tensor& hc_scale,
+    const at::Tensor& hc_base,
+    const c10::optional<at::Tensor>& pre_mix,
+    int64_t hc_mult,
+    int64_t hc_sinkhorn_iters,
+    double norm_eps,
+    double hc_eps) {
+  auto output_tensors = construct_hc_pre_output_tensor(x, hc_mult);
+  at::Tensor y = std::get<0>(output_tensors);
+  at::Tensor post = std::get<1>(output_tensors);
+  at::Tensor comb_frag = std::get<2>(output_tensors);
+  at::Tensor pre = construct_hc_pre_pre_output_tensor(x, hc_mult);
+  EXEC_NPU_CMD(aclnnHcPreVa,
+               x,
+               hc_fn,
+               hc_scale,
+               hc_base,
+               pre_mix,
+               hc_mult,
+               hc_sinkhorn_iters,
+               hc_eps,
+               norm_eps,
+               y,
+               post,
+               comb_frag,
+               pre);
+
+  return std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor>(
+      y, post, comb_frag, pre);
+}
+
+std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> hc_pre_va_impl_npu(
+    const at::Tensor& x,
+    const at::Tensor& hc_fn,
+    const at::Tensor& hc_scale,
+    const at::Tensor& hc_base,
+    const c10::optional<at::Tensor>& pre_mix,
+    int64_t hc_mult,
+    int64_t hc_sinkhorn_iters,
+    double norm_eps,
+    double hc_eps) {
+  TORCH_CHECK(x.device().type() == torch_npu::utils::get_npu_device_type(),
+              "x must be on an NPU");
+  check_hc_pre_shape_and_dtype(x, hc_fn, hc_scale, hc_base, pre_mix, hc_mult);
+  TORCH_CHECK(hc_sinkhorn_iters > 0 && std::isfinite(norm_eps) &&
+                  norm_eps > 0 && std::isfinite(hc_eps) && hc_eps > 0,
+              "iterations and finite epsilon values must be positive");
+  for (const at::Tensor& tensor : {x, hc_fn, hc_scale, hc_base}) {
+    TORCH_CHECK(tensor.device() == x.device() && tensor.is_contiguous(),
+                "all inputs must be contiguous on the same NPU");
+  }
+  if (pre_mix.has_value() && pre_mix->defined()) {
+    TORCH_CHECK(pre_mix->device() == x.device() && pre_mix->is_contiguous(),
+                "pre_mix must be contiguous on the same NPU");
+  }
+  return run_hc_pre_fusion(x,
+                           hc_fn,
+                           hc_scale,
+                           hc_base,
+                           pre_mix,
+                           hc_mult,
+                           hc_sinkhorn_iters,
+                           norm_eps,
+                           hc_eps);
+}
+
+}  // namespace xllm_ops_hc_pre_va
+
+namespace xllm_ops {
+constexpr int64_t DIM_0 = 0;
+constexpr int64_t DIM_1 = 1;
+constexpr int64_t DIM_2 = 2;
+constexpr int64_t DIM_3 = 3;
+constexpr int64_t DIM_4 = 4;
+
+constexpr int64_t SMLA_METADATA_SIZE = 1024;
+
+inline at::Tensor GetValidSmlaVaTensor(
+    const c10::optional<at::Tensor> &tensor, const at::Device &device)
+{
+    return tensor.has_value()
+               ? tensor.value()
+               : at::empty({0}, at::TensorOptions().dtype(at::kInt).device(device));
+}
+
+at::Tensor smla_va_metadata(
+    int64_t numHeadsQ, int64_t numHeadsKv, int64_t headDim, const c10::optional<at::Tensor> &cuSeqlensQ,
+    const c10::optional<at::Tensor> &cuSeqlensOriKv, const c10::optional<at::Tensor> &cuSeqlensCmpKv,
+    const c10::optional<at::Tensor> &sequsedQ, const c10::optional<at::Tensor> &sequsedOriKv,
+    const c10::optional<at::Tensor> &sequsedCmpKv, const c10::optional<at::Tensor> &cmpResidualKv,
+    const c10::optional<at::Tensor> &oriTopkLength, const c10::optional<at::Tensor> &cmpTopkLength, int64_t batchSize,
+    int64_t maxSeqlenQ, int64_t maxSeqlenOriKv, int64_t maxSeqlenCmpKv, int64_t oriTopk, int64_t cmpTopk,
+    int64_t cmpRatio, int64_t oriMaskMode, int64_t cmpMaskMode, int64_t oriWinLeft, int64_t oriWinRight,
+    c10::string_view layoutQ, c10::string_view layoutKv, bool hasOriKv, bool hasCmpKv)
+{
+    at::Device outputDevice = at::Device(std::string("npu"));
+    if (cuSeqlensQ.has_value()) {
+        outputDevice = cuSeqlensQ.value().device();
+    } else if (cuSeqlensOriKv.has_value()) {
+        outputDevice = cuSeqlensOriKv.value().device();
+    } else if (cuSeqlensCmpKv.has_value()) {
+        outputDevice = cuSeqlensCmpKv.value().device();
+    } else if (sequsedQ.has_value()) {
+        outputDevice = sequsedQ.value().device();
+    } else if (sequsedOriKv.has_value()) {
+        outputDevice = sequsedOriKv.value().device();
+    } else if (sequsedCmpKv.has_value()) {
+        outputDevice = sequsedCmpKv.value().device();
+    } else if (cmpResidualKv.has_value()) {
+        outputDevice = cmpResidualKv.value().device();
+    } else if (oriTopkLength.has_value()) {
+        outputDevice = oriTopkLength.value().device();
+    } else if (cmpTopkLength.has_value()) {
+        outputDevice = cmpTopkLength.value().device();
+    }
+
+    at::Tensor output = torch::empty({SMLA_METADATA_SIZE}, torch::dtype(torch::kInt32).device(outputDevice));
+    auto cuSeqlensQVal = GetValidSmlaVaTensor(cuSeqlensQ, outputDevice);
+    auto cuSeqlensOriKvVal = GetValidSmlaVaTensor(cuSeqlensOriKv, outputDevice);
+    auto cuSeqlensCmpKvVal = GetValidSmlaVaTensor(cuSeqlensCmpKv, outputDevice);
+    auto sequsedQVal = GetValidSmlaVaTensor(sequsedQ, outputDevice);
+    auto sequsedOriKvVal = GetValidSmlaVaTensor(sequsedOriKv, outputDevice);
+    auto sequsedCmpKvVal = GetValidSmlaVaTensor(sequsedCmpKv, outputDevice);
+    auto cmpResidualKvVal = GetValidSmlaVaTensor(cmpResidualKv, outputDevice);
+    auto oriTopkLengthVal = GetValidSmlaVaTensor(oriTopkLength, outputDevice);
+    auto cmpTopkLengthVal = GetValidSmlaVaTensor(cmpTopkLength, outputDevice);
+
+    // convert str
+    std::string layoutQStr = std::string(layoutQ);
+    std::string layoutKvStr = std::string(layoutKv);
+    char *layoutQPtr = const_cast<char *>(layoutQStr.c_str());
+    char *layoutKvPtr = const_cast<char *>(layoutKvStr.c_str());
+
+    EXEC_NPU_CMD(aclnnSmlaVaMetadata, cuSeqlensQVal, cuSeqlensOriKvVal, cuSeqlensCmpKvVal, sequsedQVal,
+              sequsedOriKvVal, sequsedCmpKvVal, cmpResidualKvVal, oriTopkLengthVal, cmpTopkLengthVal, numHeadsQ,
+              numHeadsKv, headDim, batchSize, maxSeqlenQ, maxSeqlenOriKv, maxSeqlenCmpKv, oriTopk, cmpTopk, cmpRatio,
+              oriMaskMode, cmpMaskMode, oriWinLeft, oriWinRight, layoutQPtr, layoutKvPtr, hasOriKv, hasCmpKv, output);
+    return output;
+}
+
+void CheckQueryShape(const at::Tensor &q, const std::string &layoutQStr)
+{
+    TORCH_CHECK(layoutQStr == "BSND" || layoutQStr == "TND", "The layout of query only support BSND and TND, but got ",
+                layoutQStr);
+    TORCH_CHECK(q.numel() > 0, "Tensor query is empty.");
+    for (int64_t i = 0; i < q.dim(); i++) {
+        TORCH_CHECK(q.size(i) > 0,
+                    "All values within query's shape should be greater "
+                    "than 0, but shape[",
+                    i, "] is ", q.size(i));
+    }
+    if (layoutQStr == "BSND") {
+        TORCH_CHECK(q.dim() == DIM_4, "When the layout of query is BSND, the query dimension must be 4, but got ",
+                    q.dim());
+    } else {
+        TORCH_CHECK(q.dim() == DIM_3, "When the layout of query is TND, the query dimension must be 3, but got ",
+                    q.dim());
+    }
+}
+
+int64_t GetKvHeadNum(const c10::optional<at::Tensor> &oriKv, const c10::optional<at::Tensor> &cmpKv,
+                     const std::string &layoutKvStr)
+{
+    TORCH_CHECK(oriKv.has_value() || cmpKv.has_value(),
+                "ori_kv or cmp_kv is required when return_softmax_lse is true.");
+    const at::Tensor &kv = oriKv.has_value() ? oriKv.value() : cmpKv.value();
+    if (layoutKvStr == "TND") {
+        return kv.size(DIM_1);
+    }
+    return kv.size(DIM_2);
+}
+
+std::tuple<at::Tensor, at::Tensor> MakeSmlaVaOutputs(const at::Tensor &q,
+                                                             const c10::optional<at::Tensor> &oriKv,
+                                                             const c10::optional<at::Tensor> &cmpKv,
+                                                             const std::string &layoutQStr,
+                                                             const std::string &layoutKvStr, bool returnSoftmaxLse)
+{
+    CheckQueryShape(q, layoutQStr);
+    at::Tensor attenOut = at::empty_like(q);
+    at::Tensor softmaxLse;
+    if (!returnSoftmaxLse) {
+        softmaxLse = at::empty({0}, q.options().dtype(torch::kFloat32));
+        return {attenOut, softmaxLse};
+    }
+
+    int64_t kvHeadNum = GetKvHeadNum(oriKv, cmpKv, layoutKvStr);
+    TORCH_CHECK(kvHeadNum > 0, "head num of ori_kv or cmp_kv must be greater than 0, but got ", kvHeadNum);
+    if (layoutQStr == "BSND") {
+        softmaxLse = at::empty({q.size(DIM_0), kvHeadNum, q.size(DIM_1), q.size(DIM_2) / kvHeadNum},
+                               q.options().dtype(torch::kFloat32));
+    } else {
+        softmaxLse =
+            at::empty({kvHeadNum, q.size(DIM_0), q.size(DIM_1) / kvHeadNum}, q.options().dtype(torch::kFloat32));
+    }
+    return {attenOut, softmaxLse};
+}
+
+std::tuple<at::Tensor, at::Tensor> smla_va(
+    const at::Tensor &q, const c10::optional<at::Tensor> &oriKv, const c10::optional<at::Tensor> &cmpKv,
+    const c10::optional<at::Tensor> &oriSparseIndices, const c10::optional<at::Tensor> &cmpSparseIndices,
+    const c10::optional<at::Tensor> &oriBlockTable, const c10::optional<at::Tensor> &cmpBlockTable,
+    const c10::optional<at::Tensor> &cuSeqlensQ, const c10::optional<at::Tensor> &cuSeqlensOriKv,
+    const c10::optional<at::Tensor> &cuSeqlensCmpKv, const c10::optional<at::Tensor> &sequsedQ,
+    const c10::optional<at::Tensor> &sequsedOriKv, const c10::optional<at::Tensor> &sequsedCmpKv,
+    const c10::optional<at::Tensor> &cmpResidualKv, const c10::optional<at::Tensor> &oriTopkLength,
+    const c10::optional<at::Tensor> &cmpTopkLength, const c10::optional<at::Tensor> &sinks,
+    const c10::optional<at::Tensor> &metadata, double softmaxScale, int64_t cmpRatio, int64_t oriMaskMode,
+    int64_t cmpMaskMode, int64_t oriWinLeft, int64_t oriWinRight, c10::string_view layoutQ, c10::string_view layoutKv,
+    int64_t topkValueMode, bool returnSoftmaxLse)
+{
+    std::string layoutQStr = std::string(layoutQ);
+    std::string layoutKvStr = std::string(layoutKv);
+    // convert str
+    char *layoutQPtr = const_cast<char *>(layoutQStr.c_str());
+    char *layoutKvPtr = const_cast<char *>(layoutKvStr.c_str());
+
+    // construct the atten_out tensor
+    std::tuple<at::Tensor, at::Tensor> sparseFlashMlaAttenOut =
+        MakeSmlaVaOutputs(q, oriKv, cmpKv, layoutQStr, layoutKvStr, returnSoftmaxLse);
+    at::Tensor attenOut = std::get<0>(sparseFlashMlaAttenOut);
+    at::Tensor softmaxLse = std::get<1>(sparseFlashMlaAttenOut);
+
+    EXEC_NPU_CMD(aclnnSmlaVa, q, oriKv, cmpKv, oriSparseIndices, cmpSparseIndices, oriBlockTable, cmpBlockTable,
+              cuSeqlensQ, cuSeqlensOriKv, cuSeqlensCmpKv, sequsedQ, sequsedOriKv, sequsedCmpKv, cmpResidualKv,
+              oriTopkLength, cmpTopkLength, sinks, metadata, softmaxScale, cmpRatio, oriMaskMode, cmpMaskMode,
+              oriWinLeft, oriWinRight, layoutQPtr, layoutKvPtr, topkValueMode, returnSoftmaxLse, attenOut, softmaxLse);
+    return std::tuple<at::Tensor, at::Tensor>(attenOut, softmaxLse);
+}
+
+} // namespace xllm_ops
+
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  register_mega_kda_ops(m);
   m.def("select_unshared_kv", &select_unshared_kv_impl_npu, "select_unshared_kv");
   m.def("cache_unshared_kv", &cache_unshared_kv_impl_npu, "cache_unshared_kv");
   m.def("x_attention", &x_attention_impl_npu, "x_attention");
+  m.def("cross_attention", &cross_attention_impl_npu, "cross_attention");
   m.def("beam_search", &beam_search_impl_npu, "beam_search");
   m.def("beam_search_group", &beam_search_group_impl_npu, "beam_search_group");
+  m.def("ada_rms_norm", &ada_rms_norm_impl_npu, "ada_rms_norm",
+        pybind11::arg("x"), pybind11::arg("scale"), pybind11::arg("shift"),
+        pybind11::arg("weight") = pybind11::none(),
+        pybind11::arg("eps") = 1e-6);
+  m.def("rms_norm_channels", &rms_norm_channels_impl_npu, "rms_norm_channels",
+        pybind11::arg("value"), pybind11::arg("gamma"),
+        pybind11::arg("eps") = 1e-12);
   m.def("beam_search_rec_final_select",
         &beam_search_rec_final_select_impl_npu,
         "beam_search_rec_final_select");
@@ -2126,26 +3073,54 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         &mega_gdn_prefill_op,
         "mega_gdn_prefill_op");
   m.def("layer_norm_fwd", &layer_norm_fwd_impl_npu, "layer_norm_fwd");
+  m.def("ecr_routing_normalize_compact", &ecr_routing_normalize_compact_impl_npu,
+        "ecr_routing_normalize_compact");
+  m.def("ecr_expert_selection_threshold",
+        &ecr_expert_selection_threshold_impl_npu,
+        "ecr_expert_selection_threshold");
+  m.def("ecr_token_routing_statistics",
+        &ecr_token_routing_statistics_impl_npu,
+        "ecr_token_routing_statistics");
   m.def("moe_fused_add_topk", &moe_fused_add_topk_impl_npu, "moe_fused_add_topk");
   m.def("moe_fused_reducesum_div", &moe_fused_reducesum_div_impl_npu, "moe_fused_reducesum_div");
   m.def("replace_token", &replace_token_impl_npu, "replace_token");
+  m.def("rejection_sample",
+        &rejection_sample_impl_npu,
+        "rejection_sample",
+        pybind11::arg("target_logits"),
+        pybind11::arg("draft_ids"),
+        pybind11::arg("draft_logits") = pybind11::none(),
+        pybind11::arg("uniforms") = pybind11::none(),
+        pybind11::arg("do_sample") = pybind11::none());
   m.def("mtp_prepare_next_draft",
         &mtp_prepare_next_draft_impl_npu,
         "mtp_prepare_next_draft");
   m.def("convert_kv_cache_format", &convert_kv_cache_format_impl_npu, "convert_kv_cache_format");
   m.def("scatter_nd_update_v2", &scatter_nd_update_v2_impl_npu, "scatter_nd_update_v2");
+  m.def("quant_lightning_indexer_v2_metadata_va",
+        &quant_lightning_indexer_v2_metadata_va_impl_npu,
+        "quant_lightning_indexer_v2_metadata_va");
   m.def("reshape_and_cache_a5",
         &reshape_and_cache_a5_impl_npu,
         "reshape_and_cache_a5");
   m.def("inplace_partial_rotary_mul", &inplace_partial_rotary_mul_impl_npu, "inplace_partial_rotary_mul");
   m.def("hc_post", &hc_post_impl_npu, "hc_post");
+  m.def("hc_post_va", &hc_post_va_impl_npu, "hc_post_va");
   m.def("add_rms_norm_bias", &add_rms_norm_bias_impl_npu, "add_rms_norm_bias");
+  m.def("rms_norm_cast_va", &rms_norm_cast_va_impl_npu, "rms_norm_cast_va");
   m.def("gamma_add_rms_norm",
         &gamma_add_rms_norm_impl_npu,
         "gamma_add_rms_norm");
+  m.def("add_gamma_add_rms_norm",
+        &add_gamma_add_rms_norm_impl_npu,
+        "add_gamma_add_rms_norm");
+  m.def("split_qkv_norm_rope",
+        &split_qkv_norm_rope_impl_npu,
+        "split_qkv_norm_rope");
   m.def("moe_init_routing_custom", &moe_init_routing_custom_impl_npu, "moe_init_routing_custom");
   m.def("moe_init_routing_v3", &moe_init_routing_v3_impl_npu, "moe_init_routing_v3");
   m.def("hc_pre_sinkhorn", &hc_pre_sinkhorn_impl_npu, "hc_pre_sinkhorn");
+  m.def("hc_pre_va", &xllm_ops_hc_pre_va::hc_pre_va_impl_npu, "DSV4.1 hc_pre_va");
   m.def("pp_matmul_opt", &pp_matmul_opt_impl_npu, "pp_matmul_opt");
   m.def("moe_grouped_matmul", &moe_grouped_matmul_impl_npu, "moe_grouped_matmul");
   m.def("index_group_matmul", &index_group_matmul_impl_npu, "index_group_matmul");
@@ -2158,6 +3133,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("laser_attention", &laser_attention_impl_npu, "laser_attention");
   m.def("x_flash_attention_infer", &x_flash_attention_infer_impl_npu, "x_flash_attention_infer");
   m.def("multi_latent_attention", &multi_latent_attention_impl_npu, "multi_latent_attention");
+  m.def("kv_quant_sparse_flash_attention_va",
+        &kv_quant_sparse_flash_attention_va_impl_npu,
+        "kv_quant_sparse_flash_attention_va");
   m.def("rms_norm_dynamic_quant", &rms_norm_dynamic_quant_impl_npu, "rms_norm_dynamic_quant");
   m.def("lightning_indexer_quant", &lightning_indexer_quant_impl_npu, "lightning_indexer_quant");
   m.def("compressor", &compressor_impl_npu, "compressor");
@@ -2168,4 +3146,34 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("sparse_attn_sharedkv_metadata", &sparse_attn_sharedkv_metadata_impl_npu, "sparse_attn_sharedkv_metadata");
   m.def("quant_lightning_indexer_metadata", &quant_lightning_indexer_metadata_impl_npu, "quant_lightning_indexer_metadata");
   m.def("lightning_indexer_quant_metadata", &lightning_indexer_quant_metadata_impl_npu, "lightning_indexer_quant_metadata");
+}
+
+TORCH_LIBRARY_FRAGMENT(xllm_ops, ops) {
+    ops.def(
+        "smla_va_metadata(int num_heads_q, int num_heads_kv, int head_dim, *, "
+        "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_ori_kv=None, Tensor? cu_seqlens_cmp_kv=None, "
+        "Tensor? seqused_q=None, Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, "
+        "Tensor? cmp_residual_kv=None, Tensor? ori_topk_length=None, Tensor? cmp_topk_length=None, "
+        "int batch_size=0, int max_seqlen_q=0, int max_seqlen_ori_kv=0, int max_seqlen_cmp_kv=0, "
+        "int ori_topk=0, int cmp_topk=0, int cmp_ratio=0, int ori_mask_mode=0, int cmp_mask_mode=0, "
+        "int ori_win_left=-1, int ori_win_right=-1, str layout_q='BSND', str layout_kv='BSND', "
+        "bool has_ori_kv=True, bool has_cmp_kv=True) -> Tensor"
+    );
+    ops.impl("smla_va_metadata", torch::kPrivateUse1,
+             &xllm_ops::smla_va_metadata);
+
+    ops.def(
+        "smla_va(Tensor q, *, Tensor? ori_kv=None, Tensor? cmp_kv=None, "
+        "Tensor? ori_sparse_indices=None, Tensor? cmp_sparse_indices=None, "
+        "Tensor? ori_block_table=None, Tensor? cmp_block_table=None, "
+        "Tensor? cu_seqlens_q=None, Tensor? cu_seqlens_ori_kv=None, Tensor? cu_seqlens_cmp_kv=None, "
+        "Tensor? seqused_q=None, Tensor? seqused_ori_kv=None, Tensor? seqused_cmp_kv=None, "
+        "Tensor? cmp_residual_kv=None, Tensor? ori_topk_length=None, Tensor? cmp_topk_length=None, "
+        "Tensor? sinks=None, Tensor? metadata=None, float softmax_scale=1.0, int cmp_ratio=0, "
+        "int ori_mask_mode=0, int cmp_mask_mode=0, int ori_win_left=-1, int ori_win_right=-1, "
+        "str layout_q='BSND', str layout_kv='BSND', int topk_value_mode=1, "
+        "bool return_softmax_lse=False) -> (Tensor, Tensor)"
+    );
+    ops.impl("smla_va", torch::kPrivateUse1,
+             &xllm_ops::smla_va);
 }

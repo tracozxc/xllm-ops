@@ -5,6 +5,15 @@ import custom_ops_lib
 CHUNK_SIZE = 128
 
 
+def ada_rms_norm_npu(x, scale, shift, weight=None, eps=1e-6):
+    return custom_ops_lib.ada_rms_norm(x, scale, shift, weight, eps)
+
+
+# rms_norm_channels: channel-axis RMSNorm on a contiguous [B, C, T, H, W] tensor.
+def rms_norm_channels_npu(value, gamma, eps=1e-12):
+    return custom_ops_lib.rms_norm_channels(value, gamma, eps)
+
+
 # x_attention
 def x_attention_npu(query, key_cache, value_cache, unshared_key, unshared_value, actual_shared_kvlen, decode_step, 
                     shared_block_tables = None, 
@@ -14,6 +23,12 @@ def x_attention_npu(query, key_cache, value_cache, unshared_key, unshared_value,
         scale_value = 0.0
     return custom_ops_lib.x_attention(query, key_cache, value_cache, unshared_key, unshared_value, 
                                       shared_block_tables, unshared_block_tables, actual_shared_kvlen, decode_step, scale_value)
+
+# cross_attention
+def cross_attention_npu(query, key_cache, value_cache, block_table, actual_kv_lens, scale_value=None):
+    if scale_value is None:
+        scale_value = 0.0
+    return custom_ops_lib.cross_attention(query, key_cache, value_cache, block_table, actual_kv_lens, scale_value)
 
 # reshape cache kv
 def cache_unshared_kv_npu(x_key_block, x_value_block, curr_key, curr_value, block_table, decode_step):
@@ -145,6 +160,51 @@ def layer_norm_fwd_npu(x, weight, bias=None, z=None, eps=1e-6, group_size=-1,
         x, weight, bias, z, eps, group_size, norm_before_gate, is_rms_norm)
 
 
+# ecr_routing_normalize_compact (S4 top-p selection + weight normalization)
+#   prob [E,S] fp32, tau_val/tau_idx [E,B], sums/cnts [S]; returns
+#   (ids int32 [E,C], weights fp32 [E,C]) with unused slots -1/0.
+#   Positions are written per sample slice in token order; tauIdx is
+#   sample-local. Zero/one seq_lengths entry means one global sample whose
+#   single value is ignored; otherwise nonnegative lengths sum to S.
+def ecr_routing_normalize_compact_npu(prob, tau_val, tau_idx, sums, cnts,
+                                      seq_lengths=(), top_p=1.0, eps=1e-9):
+    if isinstance(seq_lengths, torch.Tensor):
+        seq_lengths = seq_lengths.detach().cpu().tolist()
+    else:
+        seq_lengths = [int(item) for item in seq_lengths]
+    return custom_ops_lib.ecr_routing_normalize_compact(
+        prob, tau_val, tau_idx, sums, cnts, seq_lengths, top_p, eps)
+
+
+# ecr_expert_selection_threshold (S2 top-p threshold detection)
+#   prob [E,S] fp32; returns (tau_val fp32 [E,B], tau_idx int32 [E,B],
+#   n_gt int32 [E,B]). tauIdx is sample-local, ties go to the smaller token.
+#   Empty samples are thresholded as (2.0, -1, 0). Zero/one seq_lengths entry
+#   means one global sample whose single value is ignored; otherwise
+#   nonnegative lengths sum to S.
+def ecr_expert_selection_threshold_npu(prob, seq_lengths=(), top_p=1.0):
+    if isinstance(seq_lengths, torch.Tensor):
+        seq_lengths = seq_lengths.detach().cpu().tolist()
+    else:
+        seq_lengths = [int(item) for item in seq_lengths]
+    return custom_ops_lib.ecr_expert_selection_threshold(
+        prob, seq_lengths, top_p)
+
+
+# ecr_token_routing_statistics (S3 per-token selection statistics)
+#   prob [E,S] fp32, tau_val fp32 [E,B], tau_idx int32 [E,B]; returns
+#   (sums fp32 [S], cnts fp32 [S]). A token counts for an expert when its
+#   probability is above tau_val, or equal to it with a sample-local index not
+#   past tau_idx. Lengths follow the S2 convention.
+def ecr_token_routing_statistics_npu(prob, tau_val, tau_idx, seq_lengths=()):
+    if isinstance(seq_lengths, torch.Tensor):
+        seq_lengths = seq_lengths.detach().cpu().tolist()
+    else:
+        seq_lengths = [int(item) for item in seq_lengths]
+    return custom_ops_lib.ecr_token_routing_statistics(
+        prob, tau_val, tau_idx, seq_lengths)
+
+
 # moe_fused_add_topk (MoE fused sigmoid + group topk routing)
 def moe_fused_add_topk_npu(x, add_num, group_num, group_topk, top_n, top_k,
                            mapping_num=None, mapping_table=None,
@@ -165,6 +225,12 @@ def moe_fused_reducesum_div_npu(input):
 def replace_token_npu(forked_token_ids, last_step_output_token_ids):
     return custom_ops_lib.replace_token(forked_token_ids,
                                         last_step_output_token_ids)
+
+# rejection_sample (greedy or random speculative verification)
+def rejection_sample_npu(target_logits, draft_ids, draft_logits=None,
+                         uniforms=None, do_sample=None):
+    return custom_ops_lib.rejection_sample(
+        target_logits, draft_ids, draft_logits, uniforms, do_sample)
 
 
 def mtp_prepare_next_draft_npu(accepted_tokens, accepted_embeddings,
@@ -195,6 +261,23 @@ def scatter_nd_update_v2_npu(var, indices, updates, strides):
     return custom_ops_lib.scatter_nd_update_v2(var, indices, updates, strides)
 
 
+# quant_lightning_indexer_v2_metadata_va (AICPU-only metadata producer for the
+# QLI V2 candidate path): builds the 1024 x int32 per-core tiling metadata that
+# the fused top-k kernel consumes. Every tensor input is optional; the output
+# device is resolved from the first present tensor. Returns the 1024-length
+# int32 metadata tensor.
+def quant_lightning_indexer_v2_metadata_va_npu(
+        num_heads_q, num_heads_k, head_dim, topk, quant_mode,
+        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k,
+        batch_size, max_seqlen_q, max_seqlen_k, layout_q, layout_k,
+        mask_mode, cmp_ratio):
+    return custom_ops_lib.quant_lightning_indexer_v2_metadata_va(
+        num_heads_q, num_heads_k, head_dim, topk, quant_mode,
+        cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, cmp_residual_k,
+        batch_size, max_seqlen_q, max_seqlen_k, layout_q, layout_k,
+        mask_mode, cmp_ratio)
+
+
 # inplace_partial_rotary_mul (in-place interleaved partial RoPE on x[..., start:end])
 #   x: [B, S, N, allHeadDim]; cos/sin: [B, S, 1, headDim] with headDim=end-start
 #   mode must be 1 (interleave); partial_slice=[start, end]
@@ -208,14 +291,60 @@ def hc_post_npu(x, residual, post, comb):
     return custom_ops_lib.hc_post(x, residual, post, comb)
 
 
+def hc_post_va_npu(x, residual, post, comb):
+    return custom_ops_lib.hc_post_va(x, residual, post, comb)
+
+
 def add_rms_norm_bias_npu(x1, x2, gamma, beta=None, eps=1e-6):
     return custom_ops_lib.add_rms_norm_bias(x1, x2, gamma, beta, eps)
+
+
+# rms_norm_cast_va: RMSNorm + fp32 cast (dual output).
+#   rstd = 1/sqrt(mean(x^2, -1) + eps); y = x*rstd*gamma (input dtype);
+#   y_fp32 = y widened to fp32 (already-rounded result for MoE routing).
+#   x:(...,H) fp16/bf16, gamma:(H,) same dtype. epsilon default 1e-6.
+def rms_norm_cast_va_npu(x, gamma, epsilon=1e-6):
+    return custom_ops_lib.rms_norm_cast_va(x, gamma, epsilon)
 
 
 def gamma_add_rms_norm_npu(x1, x2, gamma, eps=1e-6,
                            add_gamma_offset=False):
     return custom_ops_lib.gamma_add_rms_norm(
         x1, x2, gamma, eps, add_gamma_offset)
+
+
+def add_gamma_add_rms_norm_npu(x1, x2, x3, gamma, eps=1e-6,
+                               add_gamma_offset=False):
+    return custom_ops_lib.add_gamma_add_rms_norm(
+        x1, x2, x3, gamma, eps, add_gamma_offset)
+
+
+# split_qkv_norm_rope: fused SplitQKV + QK-RMSNorm + RoPE (NeoX half-split).
+#   qkv:[B,S,(Nq+2*Nk)*D+tail], gamma:[D], cos/sin:[B,S,rope_stride].
+#   Returns (q, k, v): BSND [B,S,H*D] or BNSD [B,H,S,D] when layout_bnsd=True.
+def split_qkv_norm_rope_npu(qkv, q_gamma, k_gamma, cos, sin, num_q_heads,
+                            num_kv_heads, eps=1e-6, gqa_expand=False,
+                            layout_bnsd=False, kv_interleaved=False,
+                            rope_dim=0):
+    return custom_ops_lib.split_qkv_norm_rope(
+        qkv, q_gamma, k_gamma, cos, sin, num_q_heads, num_kv_heads, eps,
+        gqa_expand, layout_bnsd, kv_interleaved, rope_dim)
+
+
+def hc_pre_va_npu(
+    hidden: torch.Tensor,
+    hc_fn: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    pre_mix: torch.Tensor | None = None,
+    hc_mult: int = 4,
+    hc_sinkhorn_iters: int = 20,
+    norm_eps: float = 1e-6,
+    hc_eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    return custom_ops_lib.hc_pre_va(
+        hidden, hc_fn, hc_scale, hc_base, pre_mix, hc_mult, hc_sinkhorn_iters, norm_eps, hc_eps
+    )
 
 
 # hc_pre_sinkhorn (per-token: pre/post gating + sinkhorn-normalized comb_frag)
@@ -296,7 +425,8 @@ def hc_pre_inv_rms_npu(x, epsilon=1e-6):
 
 
 # laser_attention: standard flash attention (BNSD layout), used by wan2.2.
-# query/key/value: [B, N, S, D] fp16/bf16. Returns (softmax_log_max_sum, attention_out) in fp32.
+# The softmax statistics are FP32. The attention output is BF16 for BF16 Q/K
+# with FP16 V on A3, and FP32 for the same-dtype FP16 and BF16 signatures.
 def laser_attention_npu(query, key, value, scale_value, head_num,
                         input_layout="BNSD", atten_mask=None, alibi_mask=None,
                         drop_mask=None, keep_prob=1.0, pre_tokens=2147483647,
@@ -382,6 +512,33 @@ def multi_latent_attention_npu(query, query_rope, kv_cache, kv_cache_rope,
         0, q_head, scale, kv_head, mask_type,
         q_seqlen, kv_seqlen, is_ring,
     )
+
+
+# kv_quant_sparse_flash_attention_va: paged KV int8-quant sparse flash
+# attention (vLLM variant). Returns (attention_out, softmax_max, softmax_sum);
+# softmax outputs are empty unless return_softmax_lse=True.
+# layout_query: "BSND" (query 4D) or "TND" (query 3D).
+# layout_kv: e.g. "BSND" / "PA_BSND" / "PA_ND".
+def kv_quant_sparse_flash_attention_va_npu(
+        query, key, value, sparse_indices,
+        scale_value=1.0, key_quant_mode=1, value_quant_mode=1,
+        key_dequant_scale=None, value_dequant_scale=None,
+        block_table=None, actual_seq_lengths_query=None,
+        actual_seq_lengths_kv=None,
+        sparse_block_size=1, layout_query="BSND", layout_kv="BSND",
+        sparse_mode=3, pre_tokens=9223372036854775807,
+        next_tokens=9223372036854775807, attention_mode=0,
+        quant_scale_repo_mode=1, tile_size=128, rope_head_dim=64,
+        return_softmax_lse=False):
+    return custom_ops_lib.kv_quant_sparse_flash_attention_va(
+        query, key, value, sparse_indices,
+        scale_value, key_quant_mode, value_quant_mode,
+        key_dequant_scale, value_dequant_scale,
+        block_table, actual_seq_lengths_query, actual_seq_lengths_kv,
+        sparse_block_size, layout_query, layout_kv,
+        sparse_mode, pre_tokens, next_tokens, attention_mode,
+        quant_scale_repo_mode, tile_size, rope_head_dim,
+        return_softmax_lse)
 
 
 # mega_chunk_gdn

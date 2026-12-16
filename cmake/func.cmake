@@ -8,6 +8,11 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
+set(XLLM_OPS_SOURCE_IDENTITY_DEPENDENCY)
+if(EXISTS "${CMAKE_SOURCE_DIR}/../.xllm_ops_source_identity")
+    set(XLLM_OPS_SOURCE_IDENTITY_DEPENDENCY "${CMAKE_SOURCE_DIR}/../.xllm_ops_source_identity")
+endif()
+
 function(filter_copy_files SELECTED_FILES SELECTED_DIRS)
     set(_selected_files "")
     set(_selected_dirs "")
@@ -92,7 +97,8 @@ function(op_add_subdirectory OP_LIST OP_DIR_LIST)
                 "${CMAKE_CURRENT_SOURCE_DIR}/moe/**/framework/CMakeLists.txt"
                 "${CMAKE_CURRENT_SOURCE_DIR}/ffn/**/framework/CMakeLists.txt"
                 "${CMAKE_CURRENT_SOURCE_DIR}/mc2/**/framework/CMakeLists.txt"
-           
+
+                "${CMAKE_CURRENT_SOURCE_DIR}/expert_chosen_routing/**/op_host/CMakeLists.txt"
                 "${CMAKE_CURRENT_SOURCE_DIR}/**/op_host/CMakeLists.txt"
             )
             List(APPEND OP_HOST_CMAKE_FILES ${CANNDEV_OPS_HOST_CMAKE_FILES})
@@ -241,6 +247,19 @@ function(add_ops_info_target)
     set(OPS_INFO_INNER_INI    ${base_aclnn_binary_dir}/inner/aic-${OPINFO_COMPUTE_UNIT}-ops-info.ini)
     set(OPS_INFO_EXCLUDE_INI  ${base_aclnn_binary_dir}/exc/aic-${OPINFO_COMPUTE_UNIT}-ops-info.ini)
 
+    # opbuild only writes the inner/exc ini when that group has an op, so a
+    # filtered build (-n) leaves them missing; depending on them would fail
+    # with "No rule to make target". parse_ini_to_json skips absent files.
+    set(_ops_info_deps ${OPS_INFO_INI}
+            ${ASCENDC_CMAKE_UTIL_DIR}/parse_ini_to_json.py
+            ${XLLM_OPS_SOURCE_IDENTITY_DEPENDENCY})
+    if (generate_aclnn_inner_srcs)
+        list(APPEND _ops_info_deps ${OPS_INFO_INNER_INI})
+    endif()
+    if (generate_exclude_proto_srcs)
+        list(APPEND _ops_info_deps ${OPS_INFO_EXCLUDE_INI})
+    endif()
+
     add_custom_command(OUTPUT ${OPS_INFO_JSON}
             COMMAND ${HI_PYTHON} ${ASCENDC_CMAKE_UTIL_DIR}/parse_ini_to_json.py
             ${OPS_INFO_INI}
@@ -249,6 +268,7 @@ function(add_ops_info_target)
             ${OPS_INFO_JSON}
             COMMAND mkdir -p ${CUSTOM_OPS_INFO_DIR}
             COMMAND cp -f ${OPS_INFO_JSON} ${CUSTOM_OPS_INFO_DIR}
+            DEPENDS ${_ops_info_deps}
     )
 
     add_custom_target(${OPS_INFO_TARGET} ALL
@@ -428,12 +448,14 @@ function(add_ops_src_copy)
                     COMMAND cp -rf ${SRC_FILES} ${SRC_COPY_DST}
                     COMMAND rm -rf ${SRC_COPY_DST}/op_kernel/
                     COMMAND touch ${_BUILD_FLAG}
+                    DEPENDS ${XLLM_OPS_SOURCE_IDENTITY_DEPENDENCY}
             )
         else()
             add_custom_command(OUTPUT ${_BUILD_FLAG}
                     COMMAND mkdir -p ${SRC_COPY_DST}
                     COMMAND cp -rf ${SRC_FILES} ${SRC_COPY_DST}
                     COMMAND touch ${_BUILD_FLAG}
+                    DEPENDS ${XLLM_OPS_SOURCE_IDENTITY_DEPENDENCY}
             )
         endif()
 
@@ -474,6 +496,7 @@ function(add_bin_compile_target)
     endforeach()
 
     set(_ops_target_list)
+    set(_ops_binary_dependencies)
     set(compile_scripts)
     file(GLOB scripts_list ${GEN_OUT_DIR}/*.sh)
     list(APPEND compile_scripts ${scripts_list})
@@ -537,7 +560,9 @@ function(add_bin_compile_target)
 
             set(DYNAMIC_PY_FILE ${OP_SRC_OUT_DIR}/${op_type}.py)
             add_custom_command(OUTPUT ${DYNAMIC_PY_FILE}
-                    COMMAND cp -rf ${ASCEND_IMPL_OUT_DIR}/dynamic/${op_file}.py ${DYNAMIC_PY_FILE}
+                    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                            ${ASCEND_IMPL_OUT_DIR}/dynamic/${op_file}.py ${DYNAMIC_PY_FILE}
+                    DEPENDS ${ASCEND_IMPL_OUT_DIR}/dynamic/${op_file}.py
                     # COMMAND bash ${CMAKE_CURRENT_SOURCE_DIR}/../cmake/scripts/update_get_kernel_source.sh ${DYNAMIC_PY_FILE}
             )
 
@@ -612,6 +637,7 @@ function(add_bin_compile_target)
         if (_compile_flag)
             set(_BUILD_COMMAND)
             set(_BUILD_FLAG ${GEN_OUT_DIR}/${OP_TARGET_NAME}_${op_index}.done)
+            list(APPEND _ops_binary_dependencies ${_BUILD_FLAG})
             if (ENABLE_OPS_HOST OR ENABLE_HOST_TILING)
                 list(APPEND _BUILD_COMMAND export ASCEND_CUSTOM_OPP_PATH=${CUSTOM_DIR} &&)
             endif ()
@@ -626,6 +652,7 @@ function(add_bin_compile_target)
             add_custom_command(OUTPUT ${_BUILD_FLAG}
                     COMMAND ${_BUILD_COMMAND}
                     COMMAND touch ${_BUILD_FLAG}
+                    DEPENDS ${DYNAMIC_PY_FILE} ${XLLM_OPS_SOURCE_IDENTITY_DEPENDENCY}
                     WORKING_DIRECTORY ${GEN_OUT_DIR}
             )
 
@@ -648,6 +675,8 @@ function(add_bin_compile_target)
 
         add_custom_command(OUTPUT ${BINARY_INFO_CONFIG_FILE}
                 COMMAND ${HI_PYTHON} ${ASCENDC_CMAKE_UTIL_DIR}/ascendc_ops_config.py -p ${BIN_OUT_DIR} -s ${BINARY_COMPUTE_UNIT}
+                DEPENDS ${_ops_binary_dependencies}
+                        ${ASCENDC_CMAKE_UTIL_DIR}/ascendc_ops_config.py
         )
 
         add_custom_target(${OPS_CONFIG_TARGET}

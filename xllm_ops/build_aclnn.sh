@@ -110,7 +110,6 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
     log "catlass include=${ABSOLUTE_CATLASS_PATH}"
 
     CUSTOM_OPS_ARRAY=(
-        "sparse_flash_attention"
         "sparse_flash_attention_lse"
         "moe_init_routing_custom"
         "moe_gating_top_k"
@@ -119,14 +118,17 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
         "gamma_add_rms_norm"
         "lightning_indexer_quant"
         "compressor"
-        "quant_lightning_indexer"  ## 已在 CANN 中内置，见 opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/quant_lightning_indexer
+        "quant_lightning_indexer"  ## 已在 CANN 中内置
         "quant_lightning_indexer_metadata"
+        "quant_lightning_indexer_v2_va"
+        "quant_lightning_indexer_v2_metadata_va"
         "lightning_indexer_quant_metadata"
         "sparse_attn_sharedkv"
         "sparse_attn_sharedkv_metadata"
         "hc_pre_sinkhorn"
         "hc_pre_inv_rms"
         "hc_post"
+        "hc_post_va"
         "rms_norm_dynamic_quant"
         "inplace_partial_rotary_mul"
         "dispatch_ffn_combine"
@@ -136,13 +138,19 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
         ### JD's in-house operators ####
         "beam_search_group"
         "x_attention"
+        "cross_attention"
         "cache_unshared_kv"
         "causal_conv1d"
         "causal_conv1d_qkv"
         "mega_gdn_draft_decode"
         "mega_gdn_decode"
         "mega_gdn_mtp_decode"
+        "mega_gdn_inproj_nd_decode"
+        "mega_gdn_inproj_nd_mtp_decode"
+        "mega_gdn_mtp_decode_varlen"
         "mega_gdn_prefill_op"
+        "mega_kda_prefill"
+        "mega_kda_decode"
         "convert_kv_cache_format"
         "beam_search"
         "index_group_matmul"
@@ -159,6 +167,7 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
         "recurrent_gated_delta_rule"
         "replace_token"
         "mtp_prepare_next_draft"
+        "rejection_sample"
         "select_unshared_kv"
         "x_attention_tl"
         "x_flash_attention_infer"
@@ -167,6 +176,10 @@ elif [[ "$SOC_VERSION" =~ ^(ascend)?910b ]]; then
         "mega_chunk_gdn"
         "laser_attention"
         "layer_norm_fwd"
+        "sigmoid_mul"
+        "xllm_chunk_kda_fwd_prepare"
+        "pre_process_fwd_kernel_merged"
+        "merge_fwd_bwd_kernel"
     )
 
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
@@ -186,40 +199,57 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
     fi
     
     CUSTOM_OPS_ARRAY=(
-        "sparse_flash_attention"
         "sparse_flash_attention_lse"
         "moe_init_routing_custom"
         "moe_gating_top_k"
         "moe_gating_top_k_hash"
         "add_rms_norm_bias"
         "gamma_add_rms_norm"
+        "rms_norm_channels"
         "lightning_indexer_quant"
         "lightning_indexer_quant_metadata"
         "compressor"
-        "quant_lightning_indexer"  ## 已在 CANN 中内置，见 opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/quant_lightning_indexer
+        "quant_lightning_indexer"  ## 已在 CANN 中内置
         "quant_lightning_indexer_metadata"
+        "quant_lightning_indexer_v2_va"
+        "quant_lightning_indexer_v2_metadata_va"
+        "quant_sparse_lightning_indexer_metadata_va"
         "sparse_attn_sharedkv"
         "sparse_attn_sharedkv_metadata"
+        "smla_va"
+        "smla_va_metadata"
         "hc_pre_sinkhorn"
         "hc_pre_inv_rms"
+        "hc_pre_va"
         "hc_post"
+        "hc_post_va"
         "rms_norm_dynamic_quant"
         "inplace_partial_rotary_mul"
         "dispatch_ffn_combine"
         "dispatch_gmm_combine_decode"
         "dequant_swiglu_quant"  ## 已在 CANN 中内置，见 aarch64-linux/include/aclnnop/aclnn_dequant_swiglu_quant.h
         "scatter_nd_update_v2"
+        "kv_quant_sparse_flash_attention_va"
+        "rms_norm_cast_va"
+        "kda_replayssm_verify_record"
+        "kda_replayssm_correction_fold"
 
          ### JD's in-house operators ####
         "beam_search_group"
         "x_attention"
+        "cross_attention"
         "cache_unshared_kv"
         "causal_conv1d"
         "causal_conv1d_qkv"
         "mega_gdn_draft_decode"
         "mega_gdn_decode"
         "mega_gdn_mtp_decode"
+        "mega_gdn_inproj_nd_decode"
+        "mega_gdn_inproj_nd_mtp_decode"
+        "mega_gdn_mtp_decode_varlen"
         "mega_gdn_prefill_op"
+        "mega_kda_prefill"
+        "mega_kda_decode"
         "convert_kv_cache_format"
         "beam_search"
         "index_group_matmul"
@@ -233,25 +263,34 @@ elif [[ "$SOC_VERSION" =~ ^ascend910_93 ]]; then
         "pp_matmul_opt"
         "quant_matmul_nz_decode"
         "recurrent_gated_delta_rule"
+        "dequant_situ_quant"
         "replace_token"
         "mtp_prepare_next_draft"
+        "rejection_sample"
+        "dsa_kv_offloading_plan_nope"
+        "dsa_kv_offloading_plan_rope"
+        "dsa_kv_offloading_serve_nope"
+        "dsa_kv_offloading_serve_rope"
         "select_unshared_kv"
         "x_attention_tl"
         "x_flash_attention_infer"
         "onerec_final_beam_select"
         "rec_constrained_top_k"
         "laser_attention"
+        "qkv_projection_rmsnorm_rope_gate"
         "layer_norm_fwd"
+        "sigmoid_mul"
     )
     CANN_TOOLKIT_VERSION="$(get_cann_toolkit_version || true)"
     if [[ "${CANN_TOOLKIT_VERSION}" =~ ^([0-9]+)\.([0-9]+) ]]; then
         if [[ "${BASH_REMATCH[1]}" -ge 9 ]]; then
             CUSTOM_OPS_ARRAY+=("mega_chunk_gdn")
+            CUSTOM_OPS_ARRAY+=("xllm_chunk_kda_fwd_prepare" "pre_process_fwd_kernel_merged" "merge_fwd_bwd_kernel")
         else
-            log "skip mega_chunk_gdn for CANN version ${CANN_TOOLKIT_VERSION}"
+            log "skip mega_chunk_gdn and kda cp ops for CANN version ${CANN_TOOLKIT_VERSION}"
         fi
     else
-        log "skip mega_chunk_gdn because CANN version is unavailable"
+        log "skip mega_chunk_gdn and kda cp ops because CANN version is unavailable"
     fi
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend910_93"
@@ -273,6 +312,8 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
     log "catlass include=${ABSOLUTE_CATLASS_PATH}"
 
     CUSTOM_OPS_ARRAY=(
+        "ada_rms_norm"
+        "rms_norm_channels"
         "moe_init_routing_custom"
         "moe_gating_top_k_hash"
         "add_rms_norm_bias"
@@ -280,13 +321,14 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "lightning_indexer_quant" 
         "lightning_indexer_quant_metadata"
         "compressor"
-        "quant_lightning_indexer"  ## 已在 CANN 中内置，见 opp/built-in/op_impl/ai_core/tbe/impl/ops_transformer/ascendc/quant_lightning_indexer
+        "quant_lightning_indexer"  ## 已在 CANN 中内置
         "quant_lightning_indexer_metadata"
         "sparse_attn_sharedkv"
         "sparse_attn_sharedkv_metadata"
         "hc_pre_sinkhorn"
         "hc_pre_inv_rms"
         "hc_post"
+        "hc_post_va"
         "rms_norm_dynamic_quant"
         "inplace_partial_rotary_mul"
        # "dispatch_ffn_combine"   # A5中使用moe_mega算子替换
@@ -301,7 +343,11 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "causal_conv1d_qkv"
         "mega_gdn_draft_decode"
         "mega_gdn_decode"
+        "mega_kda_prefill"
+        "mega_kda_decode"
         "mega_gdn_mtp_decode"
+        "mega_gdn_inproj_nd_decode"
+        "mega_gdn_inproj_nd_mtp_decode"
         "convert_kv_cache_format"
         "beam_search"
         "index_group_matmul"
@@ -319,10 +365,17 @@ elif [[ "$SOC_VERSION" =~ ^ascend950 ]]; then
         "onerec_final_beam_select"
         "rec_constrained_top_k"
          "multi_latent_attention"
-        "laser_attention"
         "mega_chunk_gdn"
         "mega_gdn_prefill_op"
         "layer_norm_fwd"
+        "ecr_routing_normalize_compact"
+        "ecr_expert_selection_threshold"
+        "ecr_token_routing_statistics"
+        "xllm_chunk_kda_fwd_prepare"
+        "pre_process_fwd_kernel_merged"
+        "merge_fwd_bwd_kernel"
+        "cross_attention"
+        "split_qkv_norm_rope"
     )
     CUSTOM_OPS=$(IFS=';'; echo "${CUSTOM_OPS_ARRAY[*]}")
     SOC_ARG="ascend950"

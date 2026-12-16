@@ -21,6 +21,8 @@
 namespace Address {
     template<typename TYPE>
     class AddressMappingForwardOnline {
+        DenseRoundMapping dense_round_;
+
     public:
         // B N S D的格式
         int64_t batchSize_;                        // 批次
@@ -67,6 +69,10 @@ namespace Address {
         __aicore__ __inline__ void
         forward_addrMapping_pre(ForWardAddrOnline *addr, int64_t &addr_len, int64_t round_id)
         {
+            if (dense_round_.IsEnabled()) {
+                dense_round_.Map(addr, addr_len, round_id);
+                return;
+            }
             if (this->coreNum_ == 0) {
                 return;
             }
@@ -201,14 +207,8 @@ namespace Address {
                 int64_t k = addr[i].k;
 
                 // 设置bn偏移量
-                auto bn_left_offset = left + (b * this->headNum_ + n) * this->querySequenceLen_ * this->headDim_;
-                auto bn_right_offset = right + (b * this->headNum_ + n) * this->keyValueSequenceLen_ * this->headDim_;
-                int64_t g_index = n / (this->headNum_ / this->gqaGroupNum_);
-                auto bn_right_offset_gqa =
-                        right + (b * this->gqaGroupNum_ + g_index) * this->keyValueSequenceLen_ * this->headDim_;
-
-                src[i].left = bn_left_offset + ir * ATTENTION_SCORE_BLOCK_SIZE;
-                src[i].right = bn_right_offset_gqa + ic * ATTENTION_SCORE_BLOCK_SIZE;
+                src[i].left = left + QueryHeadOffset(b, n) + ir * ATTENTION_SCORE_BLOCK_SIZE;
+                src[i].right = right + KvHeadOffset(b, n) + ic * ATTENTION_SCORE_BLOCK_SIZE;
                 src[i].out = ((round_id + 1) % 2) ? out_offset_round_even : out_offset_round_odd;
                 src[i].kx = Kx;
                 src[i].ky = Ky;
@@ -429,15 +429,9 @@ namespace Address {
                 auto k = addr[i].k;
 
                 // 设置偏移量
-                auto bn_right_offset = right + (b * this->headNum_ + n) * this->keyValueSequenceLen_ * this->headDim_;
-                int64_t g_index = n / (this->headNum_ / this->gqaGroupNum_);
-                auto bn_right_offset_gqa =
-                        right + (b * this->gqaGroupNum_ + g_index) * this->keyValueSequenceLen_ * this->headDim_;
-                auto bn_out_offset = out + (b * this->headNum_ + n) * this->querySequenceLen_ * this->headDim_;
-
                 src[i].left = ((round_id + 1) % 2) ? left_offset_round_even : left_offset_round_odd;
-                src[i].right = bn_right_offset_gqa + ic * ATTENTION_SCORE_BLOCK_SIZE;
-                src[i].out = bn_out_offset + ir * ATTENTION_SCORE_BLOCK_SIZE;
+                src[i].right = right + KvHeadOffset(b, n) + ic * ATTENTION_SCORE_BLOCK_SIZE;
+                src[i].out = out + QueryHeadOffset(b, n) + ir * ATTENTION_SCORE_BLOCK_SIZE;
                 src[i].kx = Kx;
                 src[i].ky = Ky;
                 src[i].k = k;
@@ -665,6 +659,9 @@ namespace Address {
          */
         __aicore__ __inline__ bool is_running(int64_t round_id)
         {
+            if (dense_round_.IsEnabled()) {
+                return dense_round_.IsRunning(round_id);
+            }
             if (this->blockNumPerRow_ == 0) {
                 return false;
             }
@@ -687,10 +684,7 @@ namespace Address {
         __aicore__ __inline__ void set_tiling(int64_t core_num, int64_t local_core_index,
             int64_t block_num_per_core, int64_t ky)
         {
-            if (this->ky_ == 0) {
-                return;
-            }
-            if (this->blockNumPerCore_ == 0) {
+            if (core_num <= 0 || block_num_per_core <= 0 || ky <= 0) {
                 return;
             }
             // 初始化
@@ -725,6 +719,40 @@ namespace Address {
             int64_t total_block_num = totalRounds_segment_line * this->ky_ * this->blockNumPerRow_; // 总共的基本块
             this->totalRounds_ = (total_block_num + this->blockNumPerCore_ - 1) / this->blockNumPerCore_;
         }
+
+        __aicore__ inline void Rebalance(int id,int* assigned,int* quota) {
+            auto count=dense_round_.Rebalance(id,assigned,quota);
+            if(count>0)totalRounds_=count;
+        }
+        __aicore__ __inline__ void EnableDenseRoundMapping()
+        {
+            if (!isTriangle_ && !sparseMode_) {
+                dense_round_.Init(blockNumPerColumn_, blockNumPerRow_, totalLines_,
+                    headNum_, coreNum_, localCoreIndex_, ky_, kx_);
+                singleKvHead_ = dense_round_.IsEnabled() && batchSize_ == 1 && gqaGroupNum_ == 1;
+            }
+        }
+
+    private:
+        // With one batch and one KV head, all Q heads address the same K/V plane.
+        __aicore__ __inline__ int64_t KvHeadOffset(int64_t batch, int64_t head) const
+        {
+            if (singleKvHead_) {
+                return 0;
+            }
+            const int64_t kvHead = head / (headNum_ / gqaGroupNum_);
+            return (batch * gqaGroupNum_ + kvHead) * keyValueSequenceLen_ * headDim_;
+        }
+
+        __aicore__ __inline__ int64_t QueryHeadOffset(int64_t batch, int64_t head) const
+        {
+            const int64_t flatHead = singleKvHead_ ? head : batch * headNum_ + head;
+            return flatHead * querySequenceLen_ * headDim_;
+        }
+
+        bool singleKvHead_ = false;
+
+    public:
 
         /**
          * cube1的接口
